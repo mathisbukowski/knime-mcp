@@ -914,7 +914,7 @@ async def live_add_annotation(
 ) -> dict:
     """Add a workflow annotation (a note on the canvas) and return its id.
 
-    text is HTML if it starts with a tag, such as "<p><b>Q4</b> results</p>",
+    text is HTML if it starts with a tag, such as "<p><b>Step 1</b> load data</p>",
     otherwise plain text with one paragraph per line. border_color is #RRGGBB
     or a KNIME colour name: yellow, orange, red, green, lime, avocado,
     aquamarine, blue, petrol, dark_petrol, wood, dark_wood, silver, gray, none.
