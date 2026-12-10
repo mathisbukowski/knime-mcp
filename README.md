@@ -10,7 +10,7 @@ No KNIME Hub or Business Hub is needed. Changes appear live in the KNIME window.
 > The live tools use KNIME's internal UI gateway, which has no stability
 > guarantee and can change in any release.
 
-Tested on KNIME Analytics Platform 5.12.0 on Linux only.
+Tested on KNIME Analytics Platform 5.12.0 on Linux and Windows.
 
 ## How it works
 
@@ -77,6 +77,7 @@ To make this permanent, add this line after `-vmargs` in `knime.ini`:
 | `list_workflows` | List workflows in the workspace |
 | `get_workflow` | Show the nodes, connections and states of a saved workflow |
 | `get_node_settings` | Show the saved configuration of a node |
+| `import_knwf` | Unpack a `.knwf` export into the workspace, without overwriting |
 
 ### Live tools
 
@@ -85,19 +86,39 @@ To make this permanent, add this line after `-vmargs` in `knime.ini`:
 | `live_list_projects` | List open workflows |
 | `live_create_workflow` | Create and open a workflow in the local space |
 | `live_open_workflow` | Open a workflow by workspace-relative path |
-| `live_get_workflow` | Show the current state, including unsaved changes |
+| `live_close_project` | Close a workflow, saving or discarding unsaved changes |
+| `live_get_workflow` | Show the current state, including unsaved changes, ports and annotations |
 | `live_search_nodes` | Find installed nodes and their factory class |
 | `live_add_node` | Add a node |
 | `live_connect_nodes` | Connect two nodes |
-| `live_delete` | Delete nodes or connections |
+| `live_delete` | Delete nodes, connections or annotations |
 | `live_get_node_config` | Read node settings and their JSON schema |
 | `live_set_node_config` | Change node settings |
-| `live_get_node_settings` | Read saved settings of any node, including Swing dialogs |
-| `live_set_node_settings` | Change settings of any node, including Swing dialogs |
+| `live_get_node_settings` | Read saved settings of any node, at any nesting level |
+| `live_set_node_settings` | Change settings of any node, including Swing dialogs and nodes in metanodes or components |
+| `live_add_annotation` | Add a note to a workflow, metanode or component |
+| `live_update_annotation` | Change a note's text, border colour, position or size |
+| `live_add_port` | Add an input or output port to a metanode, component or dynamic-port node |
+| `live_remove_port` | Remove such a port |
+| `live_copy_paste` | Copy nodes, metanodes, components and notes into another open workflow |
 | `live_execute` | Execute nodes and wait for the result |
 | `live_reset` | Reset nodes |
 | `live_read_table` | Read rows from an output table |
 | `live_save` | Save the workflow to disk |
+
+### Node ids and workflow ids
+
+Top-level nodes look like `root:12`. To work inside a metanode or component,
+pass its node id as `workflow_id`. Nodes inside metanode `root:5` look like
+`root:5:2`. Nodes inside component `root:6` carry an extra `:0`, as in
+`root:6:0:4`, but the component's `workflow_id` is still `root:6`. Annotation
+ids look like `root_0`, `root:5_1` or `root:6:0_0`.
+
+### Importing part of another workflow
+
+To bring a teammate's metanode into your workflow: unpack their export with
+`import_knwf`, open it with `live_open_workflow`, copy the metanode with
+`live_copy_paste`, then close their copy with `live_close_project`.
 
 ## Example prompts
 
@@ -112,14 +133,19 @@ To make this permanent, add this line after `-vmargs` in `knime.ini`:
   use `live_get_node_settings` and `live_set_node_settings`. These edit
   `settings.xml`, so they need the setting names used in that file. They reset
   the node and everything downstream, save and reopen the workflow, clear its
-  undo history and change its `project_id`. They only work on top-level nodes.
+  undo history and change its `project_id`. They work at any nesting level and
+  only change the edited lines of `settings.xml`, keeping its line endings.
   If KNIME rejects the settings, it shows a Workflow Load dialog that you must
   dismiss yourself. The original `settings.xml` is then restored.
+- **Native dialogs:** dialogs that KNIME opens outside its web UI, such as the
+  Workflow Load warning on reopen, cannot be clicked through the gateway.
+- **Scripting dialogs:** `live_get_node_config` does not read nodes with a
+  scripting dialog, such as Expression. Use `live_get_node_settings`.
+- **Active tab:** KNIME only accepts commands for the workflow in the active
+  tab, so the live tools switch tabs as they work.
 - **Table values:** `live_read_table` returns values as KNIME displays them, so
   numbers can be rounded.
 - **Local space only:** the live tools do not open workflows from a Hub.
-- **Metanodes and components:** pass the node id as `workflow_id` to work inside
-  one. This has not been tested.
 - **Saved state:** the file tools see the last save, not unsaved changes.
 
 ## Security

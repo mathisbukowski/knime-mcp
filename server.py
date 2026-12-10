@@ -15,6 +15,7 @@ Two groups of tools:
 The gateway is internal to KNIME and can change between releases.
 """
 import asyncio
+import html
 import itertools
 import json
 import os
@@ -22,6 +23,7 @@ import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import websockets
@@ -209,14 +211,20 @@ class Gateway:
     async def show(self, project: str):
         """Make the project the active tab, so the UI store tracks it."""
         target = json.dumps(project)
-        await self.evaluate(
-            f"{ACTIVE}?.projectId === {target} ? null : {APP}.$router.push("
-            f"{{name: 'WorkflowPage', params: {{projectId: {target}, workflowId: 'root'}}}})"
-            ".then(() => null)"
+        push = (
+            f"{APP}.$router.push({{name: 'WorkflowPage', "
+            f"params: {{projectId: {target}, workflowId: 'root'}}}}).then(() => null)"
         )
-        for _ in range(40):
+        await self.evaluate(f"{ACTIVE}?.projectId === {target} ? null : {push}")
+        for attempt in range(40):
             if await self.evaluate(f"{ACTIVE}?.projectId") == project:
                 return
+            if attempt == 12:
+                # The route can already point at the project while the store
+                # shows another one, which makes the push above a no-op.
+                await self.evaluate(
+                    f"{APP}.$router.push({{path: '/get-started'}}).then(() => {push})"
+                )
             await asyncio.sleep(0.25)
         raise RuntimeError(f"Project {project} did not become active")
 
@@ -366,6 +374,9 @@ async def live_get_workflow(project_id: str | None = None, workflow_id: str = "r
                 {"index": p["index"], "name": p.get("name"), "info": p.get("info")}
                 for p in node.get("outPorts", [])
             ],
+            "in_ports": [
+                {"index": p["index"], "name": p.get("name")} for p in node.get("inPorts", [])
+            ],
         })
     connections = [
         {
@@ -377,7 +388,11 @@ async def live_get_workflow(project_id: str | None = None, workflow_id: str = "r
         }
         for connection_id, c in workflow.get("connections", {}).items()
     ]
-    return {"project_id": project, "nodes": nodes, "connections": connections}
+    annotations = [annotation_summary(a) for a in workflow.get("workflowAnnotations", [])]
+    return {
+        "project_id": project, "nodes": nodes, "connections": connections,
+        "annotations": annotations,
+    }
 
 
 @mcp.tool()
@@ -424,14 +439,15 @@ async def live_connect_nodes(
 @mcp.tool()
 async def live_delete(
     node_ids: list[str] | None = None, connection_ids: list[str] | None = None,
+    annotation_ids: list[str] | None = None,
     project_id: str | None = None, workflow_id: str = "root",
 ) -> str:
-    """Delete nodes or connections. KNIME can undo this until the project closes."""
+    """Delete nodes, connections or annotations. KNIME can undo this until the project closes."""
     async with Gateway() as gateway:
         project = await gateway.project(project_id)
         await gateway.command(
             project, workflow_id, kind="delete", nodeIds=node_ids or [],
-            connectionIds=connection_ids or [], annotationIds=[],
+            connectionIds=connection_ids or [], annotationIds=annotation_ids or [],
         )
     return "deleted"
 
@@ -510,7 +526,10 @@ def xml_entry(key: str, value, entry_type: str | None = None) -> ET.Element:
     elif isinstance(value, bool):
         entry.set("value", "true" if value else "false")
     else:
-        entry.set("value", str(value))
+        # KNIME stores control characters such as newlines as %%000NN.
+        entry.set("value", "".join(
+            f"%%{ord(char):05d}" if ord(char) < 32 else char for char in str(value)
+        ))
     return entry
 
 
@@ -579,25 +598,91 @@ async def project_item(gateway: Gateway, project: str) -> str:
     raise ValueError(f"Project {project} is not open")
 
 
-async def settings_file(gateway: Gateway, project: str, node_id: str) -> Path:
-    """Locate the saved settings.xml of a top-level node."""
+def locate_node(workflow_dir: Path, node_id: str) -> tuple[Path, str]:
+    """Find the saved settings file of a node and the id of its workflow.
+
+    Walks workflow.knime files level by level. A metanode's entry points to
+    <folder>/workflow.knime. A component's entry points to <folder>/settings.xml,
+    its inner workflow is <folder>/workflow.knime, and ids of nodes inside it
+    carry an extra :0, as in root:6:0:4, whose workflow id is root:6.
+    """
+    parts = node_id.split(":")
+    if parts[0] != "root" or len(parts) < 2:
+        raise ValueError(f"Not a node id: {node_id}")
+    directory, container, index = workflow_dir, "root", 1
+    while True:
+        nodes = load(directory / "workflow.knime").get("nodes", {}).values()
+        entry = next((n for n in nodes if n.get("id") == parts[index]), None)
+        if entry is None:
+            missing = ":".join(parts[: index + 1])
+            raise ValueError(f"Node {missing} is not saved yet. Call live_save first.")
+        path = directory / entry["node_settings_file"]
+        if index == len(parts) - 1:
+            return path, container
+        container = ":".join(parts[: index + 1])
+        directory = path.parent
+        index += 1
+        if entry.get("node_type") == "SubNode":
+            if parts[index] != "0" or index == len(parts) - 1:
+                raise ValueError(f"Nodes inside component {container} have ids like {container}:0:<n>")
+            index += 1
+
+
+async def workflow_folder(gateway: Gateway, project: str) -> Path:
     relative = await find_item_path(gateway, await project_item(gateway, project))
     if relative is None:
         raise ValueError("Only workflows in the local space are supported")
-    workflow_dir = WORKSPACE / relative
-    number = node_id.split(":")[-1]
-    if node_id.count(":") > 1:
-        raise ValueError("Nodes inside metanodes or components are not supported")
-    for node in load(workflow_dir / "workflow.knime").get("nodes", {}).values():
-        if node.get("id") == number:
-            return workflow_dir / node["node_settings_file"]
-    raise ValueError(f"Node {node_id} is not saved yet. Call live_save first.")
+    return WORKSPACE / relative
+
+
+async def settings_file(gateway: Gateway, project: str, node_id: str) -> Path:
+    """Locate the saved settings.xml of a node, at any nesting level."""
+    return locate_node(await workflow_folder(gateway, project), node_id)[0]
+
+
+async def find_container(gateway: Gateway, project: str, node_id: str) -> tuple[str, dict]:
+    """Return the id and content of the live workflow that holds a node.
+
+    Nodes in a metanode root:5 look like root:5:2. Nodes in a component root:6
+    look like root:6:0:4, with the component id as workflow id.
+    """
+    parts = node_id.split(":")
+    candidates = [":".join(parts[:-1])]
+    if len(parts) > 3 and parts[-2] == "0":
+        candidates.insert(0, ":".join(parts[:-2]))
+    for candidate in candidates:
+        try:
+            workflow = await gateway.workflow(project, candidate)
+        except RuntimeError:
+            continue
+        if node_id in workflow.get("nodes", {}):
+            return candidate, workflow
+    raise ValueError(f"Node {node_id} not found")
+
+
+def render_config(tree: ET.ElementTree, original: bytes) -> bytes:
+    """Serialize a settings file in the format of its original bytes.
+
+    Keeps the XML declaration line as it was, the line ending of the body
+    (KNIME writes CRLF after an LF-terminated first line), 4-space indentation
+    when the original was indented, and the trailing newline.
+    """
+    end = original.index(b"\n") + 1
+    header, body = original[:end], original[end:]
+    newline = "\r\n" if b"\r\n" in body else "\n"
+    root = tree.getroot()
+    if b"\n    <" in body:
+        ET.indent(root, space="    ")
+    text = ET.tostring(root, encoding="unicode").replace(" />", "/>")
+    trailing = body[len(body.rstrip(b"\r\n")):].decode()
+    return header + (text.replace("\n", newline) + trailing).encode("utf-8")
 
 
 async def close_project(gateway: Gateway, project: str):
     state = await gateway.call("ApplicationService.getState")
     others = [p["projectId"] for p in state["openProjects"] if p["projectId"] != project]
-    following = json.dumps(others[0]) if others else "undefined"
+    # Like the UI, continue with the last other tab, so route and store agree.
+    following = json.dumps(others[-1]) if others else "undefined"
     await gateway.evaluate(
         f"Promise.resolve(window.closeProject({json.dumps(project)}, {following}))"
         ".then(() => null)"
@@ -605,9 +690,15 @@ async def close_project(gateway: Gateway, project: str):
     for _ in range(40):
         state = await gateway.call("ApplicationService.getState")
         if project not in [p["projectId"] for p in state.get("openProjects", [])]:
+            break
+        await asyncio.sleep(0.25)
+    else:
+        raise RuntimeError("Project did not close")
+    # The UI store follows a moment later. Wait, so later reads see the next tab.
+    for _ in range(20):
+        if await gateway.evaluate(f"{ACTIVE}?.projectId") != project:
             return
         await asyncio.sleep(0.25)
-    raise RuntimeError("Project did not close")
 
 
 @mcp.tool()
@@ -616,7 +707,9 @@ async def live_get_node_settings(
 ) -> dict:
     """Return the saved model settings of any node, including Swing dialog nodes.
 
-    Reads settings.xml, so call live_save first to include recent changes.
+    Works at any nesting level: root:12, root:5:2 inside metanode root:5, or
+    root:6:0:4 inside component root:6. Reads settings.xml, so call live_save
+    first to include recent changes.
     """
     async with Gateway() as gateway:
         project = await gateway.project(project_id)
@@ -630,28 +723,29 @@ async def live_set_node_settings(
 ) -> dict:
     """Change the model settings of any node, including Swing dialog nodes.
 
-    Use this for nodes that live_set_node_config refuses. It resets the node
-    and everything downstream, saves the project, closes it, edits settings.xml
-    and reopens it, so the undo history is lost and project_id changes. Use the
-    returned project_id afterwards. If KNIME rejects the settings, it shows a
-    dialog that the user must dismiss, and the original settings are restored.
+    Use this for nodes that live_set_node_config refuses, and for any node
+    inside a metanode (root:5:2) or component (root:6:0:4), where the web
+    dialog tools do not reach. It resets the node and everything downstream,
+    saves the project, closes it, edits settings.xml and reopens it, so the
+    undo history is lost and project_id changes. Use the returned project_id
+    afterwards. If KNIME rejects the settings, it shows a dialog that the user
+    must dismiss, and the original settings are restored.
 
     Settings merge into the existing ones, or replace them all if replace is
     true. A dict is a nested config and a list is a KNIME array. To force a
-    type, pass {"@type": "xdouble", "value": "-Infinity"}.
+    type, pass {"@type": "xdouble", "value": "-Infinity"}. Newlines in strings,
+    such as an Expression script, can be given as \\n or as KNIME's %%00010.
     """
     async with Gateway() as gateway:
         project = await gateway.project(project_id)
-        workflow = await gateway.workflow(project, "root")
-        if node_id not in workflow["nodes"]:
-            raise ValueError(f"Node {node_id} not found")
+        container, workflow = await find_container(gateway, project, node_id)
         states = node_states(workflow)
         busy = [i for i, s in states.items() if s.get("state") in BUSY_STATES]
         if busy:
             raise RuntimeError(f"Nodes are still running: {busy}")
         executed = states[node_id].get("state") == "EXECUTED"
     if executed:
-        await change_states(project, "root", [node_id], "reset", 30)
+        await change_states(project, container, [node_id], "reset", 30)
     async with Gateway() as gateway:
         await save_project(gateway, project)
         item = await project_item(gateway, project)
@@ -665,7 +759,7 @@ async def live_set_node_settings(
         apply_settings(model, settings)
         await close_project(gateway, project)
         try:
-            tree.write(path, encoding="UTF-8", xml_declaration=True)
+            path.write_bytes(render_config(tree, original))
             reopened = await open_item(gateway, item)
         except Exception as error:
             path.write_bytes(original)
@@ -676,7 +770,7 @@ async def live_set_node_settings(
             ) from error
         await gateway.show(reopened["project_id"])
         await asyncio.sleep(STORE_SYNC_SECONDS)
-        states = node_states(await gateway.workflow(reopened["project_id"], "root"))
+        states = node_states(await gateway.workflow(reopened["project_id"], container))
     return {
         "project_id": reopened["project_id"],
         "node": states.get(node_id),
@@ -750,6 +844,258 @@ async def live_save(project_id: str | None = None) -> str:
     async with Gateway() as gateway:
         await save_project(gateway, await gateway.project(project_id))
     return "saved"
+
+
+@mcp.tool()
+async def live_close_project(project_id: str, save: bool | None = None) -> str:
+    """Close an open project.
+
+    With unsaved changes, pass save=True to save first or save=False to
+    discard them. Without either, a project with unsaved changes is not closed.
+    """
+    async with Gateway() as gateway:
+        await gateway.show(project_id)
+        dirty = (await gateway.workflow(project_id, "root")).get("dirty")
+        if dirty and save is None:
+            raise RuntimeError("The project has unsaved changes. Pass save=True or save=False.")
+        if dirty and save:
+            await save_project(gateway, project_id)
+        if dirty and not save:
+            await force_close_project(gateway, project_id)
+        else:
+            await close_project(gateway, project_id)
+    return "closed"
+
+
+async def force_close_project(gateway: Gateway, project: str):
+    """Close a project without the native save prompt, discarding changes."""
+    state = await gateway.call("ApplicationService.getState")
+    others = [p["projectId"] for p in state["openProjects"] if p["projectId"] != project]
+    await gateway.evaluate(
+        f"Promise.resolve(window.forceCloseProjects({json.dumps(project)})).then(() => null)"
+    )
+    for _ in range(40):
+        state = await gateway.call("ApplicationService.getState")
+        if project not in [p["projectId"] for p in state.get("openProjects", [])]:
+            break
+        await asyncio.sleep(0.25)
+    else:
+        raise RuntimeError("Project did not close")
+    if others:
+        await gateway.show(others[-1])
+
+
+ANNOTATION_COLORS = {
+    "none": "#FFFFFF", "silver": "#C0C4C6", "gray": "#6E6E6E", "aquamarine": "#2B94B1",
+    "blue": "#1A417A", "yellow": "#FFD800", "orange": "#FF9632", "red": "#FF4B4B",
+    "lime": "#C8E632", "green": "#3CB44B", "avocado": "#CBD9A9", "petrol": "#469990",
+    "dark_petrol": "#005559", "wood": "#D2A384", "dark_wood": "#77563C",
+}
+
+
+def annotation_html(text: str) -> str:
+    """Use text as HTML if it starts with a tag, else make one paragraph per line."""
+    if text.lstrip().startswith("<"):
+        return text
+    return "".join(f"<p>{html.escape(line)}</p>" for line in text.split("\n"))
+
+
+def annotation_color(color: str) -> str:
+    color = ANNOTATION_COLORS.get(color.lower(), color)
+    if not (color.startswith("#") and len(color) == 7):
+        raise ValueError(f"Use #RRGGBB or one of: {', '.join(ANNOTATION_COLORS)}")
+    return color.upper()
+
+
+@mcp.tool()
+async def live_add_annotation(
+    text: str, x: int, y: int, width: int = 300, height: int = 100,
+    border_color: str = "yellow", project_id: str | None = None, workflow_id: str = "root",
+) -> dict:
+    """Add a workflow annotation (a note on the canvas) and return its id.
+
+    text is HTML if it starts with a tag, such as "<p><b>Q4</b> results</p>",
+    otherwise plain text with one paragraph per line. border_color is #RRGGBB
+    or a KNIME colour name: yellow, orange, red, green, lime, avocado,
+    aquamarine, blue, petrol, dark_petrol, wood, dark_wood, silver, gray, none.
+    For a note inside a metanode or component, pass its node id as workflow_id.
+    """
+    async with Gateway() as gateway:
+        project = await gateway.project(project_id)
+        color = annotation_color(border_color)
+        result = await gateway.command(
+            project, workflow_id, kind="add_workflow_annotation",
+            bounds={"x": x, "y": y, "width": width, "height": height}, borderColor=color,
+        )
+        annotation_id = result["newAnnotationId"]
+        await gateway.command(
+            project, workflow_id, kind="update_workflow_annotation", annotationId=annotation_id,
+            text=annotation_html(text), borderColor=color,
+        )
+    return {"annotation_id": annotation_id}
+
+
+@mcp.tool()
+async def live_update_annotation(
+    annotation_id: str, text: str | None = None, border_color: str | None = None,
+    x: int | None = None, y: int | None = None, width: int | None = None,
+    height: int | None = None, project_id: str | None = None, workflow_id: str = "root",
+) -> dict:
+    """Change the text, border colour, position or size of a workflow annotation.
+
+    Only the given values change. Annotation ids come from live_get_workflow,
+    such as root_0 or root:5_1. text and border_color work as in
+    live_add_annotation.
+    """
+    async with Gateway() as gateway:
+        project = await gateway.project(project_id)
+        workflow = await gateway.workflow(project, workflow_id)
+        current = next(
+            (a for a in workflow.get("workflowAnnotations", []) if a["id"] == annotation_id), None
+        )
+        if current is None:
+            raise ValueError(f"Annotation {annotation_id} not found in {workflow_id}")
+        if text is not None or border_color is not None:
+            await gateway.command(
+                project, workflow_id, kind="update_workflow_annotation", annotationId=annotation_id,
+                text=annotation_html(text) if text is not None else current["text"]["value"],
+                borderColor=annotation_color(border_color) if border_color else current["borderColor"],
+            )
+        moves = {"x": x, "y": y, "width": width, "height": height}
+        if any(value is not None for value in moves.values()):
+            bounds = {k: v if v is not None else current["bounds"][k] for k, v in moves.items()}
+            await gateway.command(
+                project, workflow_id, kind="transform_workflow_annotation",
+                annotationId=annotation_id, bounds=bounds,
+            )
+        workflow = await gateway.workflow(project, workflow_id)
+    updated = next(a for a in workflow["workflowAnnotations"] if a["id"] == annotation_id)
+    return annotation_summary(updated)
+
+
+def annotation_summary(annotation: dict) -> dict:
+    return {
+        "id": annotation["id"],
+        "text": (annotation.get("text") or {}).get("value"),
+        "bounds": annotation.get("bounds"),
+        "border_color": annotation.get("borderColor"),
+    }
+
+
+PORT_TYPES = {
+    "table": "org.knime.core.node.BufferedDataTable",
+    "flow_variable": "org.knime.core.node.port.flowvariable.FlowVariablePortObject",
+}
+
+
+@mcp.tool()
+async def live_add_port(
+    node_id: str, side: str, port_type: str = "table", port_group: str | None = None,
+    project_id: str | None = None, workflow_id: str = "root",
+) -> dict:
+    """Add an input or output port to a metanode, component or dynamic-port node.
+
+    side is "input" or "output". port_type is "table", "flow_variable" or a
+    full KNIME port type id. port_group is only needed for native nodes with
+    several port groups. Returns the new port index. On metanodes, data ports
+    start at 0; on components and nodes, 0 is the flow variable port.
+    """
+    if side not in ("input", "output"):
+        raise ValueError('side must be "input" or "output"')
+    command = {
+        "kind": "add_port", "nodeId": node_id, "side": side,
+        "portTypeId": PORT_TYPES.get(port_type, port_type),
+    }
+    if port_group:
+        command["portGroup"] = port_group
+    async with Gateway() as gateway:
+        project = await gateway.project(project_id)
+        result = await gateway.command(project, workflow_id, **command)
+    return {"port_index": result["newPortIdx"]}
+
+
+@mcp.tool()
+async def live_remove_port(
+    node_id: str, side: str, port_index: int,
+    project_id: str | None = None, workflow_id: str = "root",
+) -> str:
+    """Remove an input or output port of a metanode, component or dynamic-port node.
+
+    Port indices are listed by live_get_workflow. Connections to the port are
+    removed too.
+    """
+    if side not in ("input", "output"):
+        raise ValueError('side must be "input" or "output"')
+    async with Gateway() as gateway:
+        project = await gateway.project(project_id)
+        await gateway.command(
+            project, workflow_id, kind="remove_port", nodeId=node_id, side=side,
+            portIndex=port_index,
+        )
+    return "removed"
+
+
+@mcp.tool()
+async def live_copy_paste(
+    node_ids: list[str], source_project_id: str, target_project_id: str, x: int, y: int,
+    annotation_ids: list[str] | None = None, source_workflow_id: str = "root",
+    target_workflow_id: str = "root",
+) -> dict:
+    """Copy nodes, metanodes, components and annotations into another workflow.
+
+    Works between two open projects or within one, at any nesting level.
+    Connections between copied nodes are kept. Nodes get new ids in the
+    target, which are returned. (x, y) is where the copied group's top-left
+    corner lands. The clipboard of the user is not touched.
+    """
+    async with Gateway() as gateway:
+        # KNIME refuses commands on a project that is not the active tab.
+        await gateway.show(source_project_id)
+        copied = await gateway.call(
+            "WorkflowService.executeWorkflowCommand", projectId=source_project_id,
+            workflowId=source_workflow_id, workflowCommand={
+                "kind": "copy", "nodeIds": node_ids, "annotationIds": annotation_ids or [],
+                "connectionBendpoints": {},
+            },
+        )
+        await gateway.show(target_project_id)
+        pasted = await gateway.command(
+            target_project_id, target_workflow_id, kind="paste", content=copied["content"],
+            position={"x": x, "y": y},
+        )
+    return {"node_ids": pasted["nodeIds"], "annotation_ids": pasted["annotationIds"]}
+
+
+@mcp.tool()
+def import_knwf(knwf_path: str, name: str | None = None) -> str:
+    """Unpack a .knwf export into the workspace root, without overwriting.
+
+    Then open it with live_open_workflow, using the returned path, to copy
+    parts of it with live_copy_paste. name defaults to the workflow's own name.
+    """
+    source = Path(knwf_path).expanduser()
+    with zipfile.ZipFile(source) as archive:
+        members = [m for m in archive.namelist() if m.strip("/")]
+        top = {m.split("/", 1)[0] for m in members}
+        if len(top) != 1 or f"{next(iter(top))}/workflow.knime" not in members:
+            raise ValueError("Not a single-workflow .knwf export")
+        original = next(iter(top))
+        target = (WORKSPACE / (name or original)).resolve()
+        if not target.is_relative_to(WORKSPACE) or target == WORKSPACE:
+            raise ValueError(f"Invalid name: {name}")
+        if target.exists():
+            raise ValueError(f"{target.name} already exists in the workspace")
+        for member in members:
+            relative = member.split("/", 1)[1] if "/" in member else ""
+            destination = (target / relative).resolve()
+            if not destination.is_relative_to(target):
+                raise ValueError(f"Unsafe path in archive: {member}")
+            if member.endswith("/"):
+                destination.mkdir(parents=True, exist_ok=True)
+            else:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(archive.read(member))
+    return str(target.relative_to(WORKSPACE))
 
 
 if __name__ == "__main__":
